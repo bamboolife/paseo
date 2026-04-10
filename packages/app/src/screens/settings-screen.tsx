@@ -480,7 +480,6 @@ function GeneralSection({
   );
 }
 
-
 interface ProvidersSectionProps {
   routeServerId: string;
 }
@@ -1112,6 +1111,10 @@ export default function SettingsScreen() {
     handleSendBehaviorChange,
   };
 
+  const providersProps: ProvidersSectionProps = {
+    routeServerId,
+  };
+
   const diagnosticsProps: DiagnosticsSectionProps = {
     voiceAudioEngine,
     isPlaybackTestRunning,
@@ -1122,10 +1125,6 @@ export default function SettingsScreen() {
   const aboutProps: AboutSectionProps = {
     appVersionText,
     isDesktopApp,
-  };
-
-  const providersProps: ProvidersSectionProps = {
-    routeServerId,
   };
 
   const sectionContentProps: Omit<SettingsSectionContentProps, "sectionId"> = {

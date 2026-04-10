@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { Logger } from "pino";
+import { createBranchChangeRouteHandler } from "./script-route-branch-handler.js";
 
 export type ListenTarget =
   | { type: "tcp"; host: string; port: number }
@@ -93,12 +94,17 @@ import type { LocalSpeechProviderConfig } from "./speech/providers/local/config.
 import type { RequestedSpeechProviders } from "./speech/speech-types.js";
 import { createSpeechService } from "./speech/speech-runtime.js";
 import { AgentManager } from "./agent/agent-manager.js";
-import { AgentStorage } from "./agent/agent-storage.js";
-import { attachAgentStoragePersistence } from "./persistence-hooks.js";
+import type { AgentSnapshotStore } from "./agent/agent-snapshot-store.js";
 import { createAgentMcpServer } from "./agent/mcp-server.js";
 import { createAllClients, shutdownProviders } from "./agent/provider-registry.js";
-import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
-import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { DbAgentSnapshotStore } from "./db/db-agent-snapshot-store.js";
+import { DbAgentTimelineStore } from "./db/db-agent-timeline-store.js";
+import { DbProjectRegistry } from "./db/db-project-registry.js";
+import { DbWorkspaceRegistry } from "./db/db-workspace-registry.js";
+import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
+import { importLegacyAgentSnapshots } from "./db/legacy-agent-snapshot-import.js";
+import { importLegacyProjectWorkspaceJson } from "./db/legacy-project-workspace-import.js";
+import { openPaseoDatabase, type PaseoDatabaseHandle } from "./db/sqlite-database.js";
 import { FileBackedChatService } from "./chat/chat-service.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { LoopService } from "./loop-service.js";
@@ -112,6 +118,14 @@ import { resolveDaemonVersion } from "./daemon-version.js";
 import type { AgentClient, AgentProvider } from "./agent/agent-sdk-types.js";
 import type { AgentProviderRuntimeSettingsMap } from "./agent/provider-launch-config.js";
 import { isHostAllowed, type AllowedHostsConfig } from "./allowed-hosts.js";
+import {
+  ScriptRouteStore,
+  createScriptProxyMiddleware,
+  createScriptProxyUpgradeHandler,
+} from "./script-proxy.js";
+import { ScriptHealthMonitor } from "./script-health-monitor.js";
+import { createScriptStatusEmitter } from "./script-status-projection.js";
+import { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
 import {
   createVoiceMcpSocketBridgeManager,
   type VoiceMcpSocketBridgeManager,
@@ -193,8 +207,10 @@ export type PaseoDaemonConfig = {
 export interface PaseoDaemon {
   config: PaseoDaemonConfig;
   agentManager: AgentManager;
-  agentStorage: AgentStorage;
+  agentStorage: AgentSnapshotStore;
   terminalManager: TerminalManager;
+  scriptRouteStore: ScriptRouteStore;
+  scriptRuntimeStore: WorkspaceScriptRuntimeStore;
   start(): Promise<void>;
   stop(): Promise<void>;
   getListenTarget(): ListenTarget | null;
@@ -208,6 +224,7 @@ export async function createPaseoDaemon(
   const bootstrapStart = performance.now();
   const elapsed = () => `${(performance.now() - bootstrapStart).toFixed(0)}ms`;
   const daemonVersion = resolveDaemonVersion(import.meta.url);
+  let database: PaseoDatabaseHandle | null = null;
 
   try {
     const serverId = getOrCreateServerId(config.paseoHome, { logger });
@@ -224,6 +241,29 @@ export async function createPaseoDaemon(
     const app = express();
     let boundListenTarget: ListenTarget | null = null;
 
+    const scriptRouteStore = new ScriptRouteStore();
+    const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();
+    let wsServer: VoiceAssistantWebSocketServer | null = null;
+    const scriptHealthMonitor = new ScriptHealthMonitor({
+      routeStore: scriptRouteStore,
+      onChange: createScriptStatusEmitter({
+        sessions: () =>
+          wsServer?.listActiveSessions().map((session) => ({
+            emit: (message) => session.emitServerMessage(message),
+          })) ?? [],
+        routeStore: scriptRouteStore,
+        runtimeStore: scriptRuntimeStore,
+        daemonPort: () => (boundListenTarget?.type === "tcp" ? boundListenTarget.port : null),
+      }),
+    });
+    const handleBranchChange = createBranchChangeRouteHandler({
+      routeStore: scriptRouteStore,
+      onRoutesChanged: (workspaceId) => {
+        scriptHealthMonitor.invalidateWorkspace(workspaceId);
+      },
+      logger,
+    });
+
     // Host allowlist / DNS rebinding protection (vite-like semantics).
     // For non-TCP (unix sockets), skip host validation.
     if (listenTarget.type === "tcp") {
@@ -236,6 +276,14 @@ export async function createPaseoDaemon(
         next();
       });
     }
+
+    // Script proxy — intercepts requests for registered *.localhost hostnames
+    // and forwards them to the corresponding local script port. Placed after
+    // the host allowlist (*.localhost is already allowed) but before CORS and
+    // the rest of the routes so proxied requests skip unnecessary middleware.
+    app.use(
+      createScriptProxyMiddleware({ routeStore: scriptRouteStore, logger }),
+    );
 
     // CORS - allow same-origin + configured origins
     const allowedOrigins = new Set([
@@ -337,20 +385,28 @@ export async function createPaseoDaemon(
 
     const httpServer = createHTTPServer(app);
 
-    const agentStorage = new AgentStorage(config.agentStoragePath, logger);
-    const projectRegistry = new FileBackedProjectRegistry(
-      path.join(config.paseoHome, "projects", "projects.json"),
+    database = await openPaseoDatabase(path.join(config.paseoHome, "db"));
+    logger.info({ elapsed: elapsed() }, "Paseo database opened");
+
+    // Script proxy WebSocket upgrade handler — must be registered before the
+    // VoiceAssistantWebSocketServer attaches its own "upgrade" listener so that
+    // script-bound upgrades are forwarded first. The handler is a no-op for
+    // requests that don't match a registered script route.
+    const scriptProxyUpgradeHandler = createScriptProxyUpgradeHandler({
+      routeStore: scriptRouteStore,
       logger,
-    );
-    const workspaceRegistry = new FileBackedWorkspaceRegistry(
-      path.join(config.paseoHome, "projects", "workspaces.json"),
-      logger,
-    );
+    });
+    httpServer.on("upgrade", scriptProxyUpgradeHandler);
+
+    const agentStorage = new DbAgentSnapshotStore(database.db);
     const chatService = new FileBackedChatService({
       paseoHome: config.paseoHome,
       logger,
     });
-    const agentManager = new AgentManager({
+    const durableTimelineStore = new DbAgentTimelineStore(database.db);
+    let agentManager: AgentManager | null = null;
+    const terminalManager = createTerminalManager();
+    agentManager = new AgentManager({
       clients: {
         ...createAllClients(logger, {
           runtimeSettings: config.agentProviderSettings,
@@ -358,26 +414,42 @@ export async function createPaseoDaemon(
         ...config.agentClients,
       },
       registry: agentStorage,
+      durableTimelineStore,
+      terminalManager,
       logger,
     });
 
-    const terminalManager = createTerminalManager();
+    const projectRegistry = new DbProjectRegistry(database.db);
+    const workspaceRegistry = new DbWorkspaceRegistry(database.db);
 
-    const detachAgentStoragePersistence = attachAgentStoragePersistence(
-      logger,
-      agentManager,
-      agentStorage,
-    );
-    await agentStorage.initialize();
-    logger.info({ elapsed: elapsed() }, "Agent storage initialized");
-    await bootstrapWorkspaceRegistries({
-      paseoHome: config.paseoHome,
-      agentStorage,
+    try {
+      await importLegacyProjectWorkspaceJson({
+        db: database.db,
+        paseoHome: config.paseoHome,
+        logger,
+      });
+      logger.info({ elapsed: elapsed() }, "Legacy project/workspace import checked");
+    } catch (err) {
+      logger.error({ err }, "Legacy project/workspace import failed (non-fatal)");
+    }
+    try {
+      await importLegacyAgentSnapshots({
+        db: database.db,
+        paseoHome: config.paseoHome,
+        logger,
+      });
+      logger.info({ elapsed: elapsed() }, "Legacy agent snapshot import checked");
+    } catch (err) {
+      logger.error({ err }, "Legacy agent snapshot import failed (non-fatal)");
+    }
+
+    const reconciliationService = new WorkspaceReconciliationService({
       projectRegistry,
       workspaceRegistry,
       logger,
     });
-    logger.info({ elapsed: elapsed() }, "Workspace registries bootstrapped");
+    reconciliationService.start();
+    logger.info({ elapsed: elapsed() }, "Workspace reconciliation service started");
     await chatService.initialize();
     logger.info({ elapsed: elapsed() }, "Chat service initialized");
     const checkoutDiffManager = new CheckoutDiffManager({
@@ -409,7 +481,6 @@ export async function createPaseoDaemon(
       "Voice mode configured for agent-scoped resume flow (no dedicated voice assistant provider)",
     );
     logger.info({ elapsed: elapsed() }, "Preparing voice and MCP runtime");
-    let wsServer: VoiceAssistantWebSocketServer | null = null;
     let voiceMcpBridgeManager: VoiceMcpSocketBridgeManager | null = null;
 
     // Create in-memory transport for Session's Agent MCP client (voice assistant tools)
@@ -418,6 +489,8 @@ export async function createPaseoDaemon(
         agentManager,
         agentStorage,
         terminalManager,
+        getDaemonTcpPort: () =>
+          boundListenTarget?.type === "tcp" ? boundListenTarget.port : null,
         paseoHome: config.paseoHome,
         enableVoiceTools: false,
         resolveSpeakHandler: (callerAgentId) =>
@@ -444,6 +517,8 @@ export async function createPaseoDaemon(
           agentManager,
           agentStorage,
           terminalManager,
+          getDaemonTcpPort: () =>
+            boundListenTarget?.type === "tcp" ? boundListenTarget.port : null,
           paseoHome: config.paseoHome,
           callerAgentId,
           enableVoiceTools: false,
@@ -564,6 +639,8 @@ export async function createPaseoDaemon(
           agentManager,
           agentStorage,
           terminalManager,
+          getDaemonTcpPort: () =>
+            boundListenTarget?.type === "tcp" ? boundListenTarget.port : null,
           paseoHome: config.paseoHome,
           callerAgentId,
           voiceOnly: true,
@@ -627,6 +704,11 @@ export async function createPaseoDaemon(
       loopService,
       scheduleService,
       checkoutDiffManager,
+      scriptRouteStore,
+      scriptRuntimeStore,
+      handleBranchChange,
+      () => (boundListenTarget?.type === "tcp" ? boundListenTarget.port : null),
+      (hostname) => scriptHealthMonitor.getHealthForHostname(hostname),
     );
 
     logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
@@ -717,13 +799,14 @@ export async function createPaseoDaemon(
       // Start speech service after listening so synchronous Sherpa native
       // model loading doesn't block the server from accepting connections.
       speechService.start();
+      scriptHealthMonitor.start();
     };
 
     const stop = async () => {
+      reconciliationService.stop();
+      scriptHealthMonitor.stop();
       await closeAllAgents(logger, agentManager);
       await agentManager.flush().catch(() => undefined);
-      detachAgentStoragePersistence();
-      await agentStorage.flush().catch(() => undefined);
       await shutdownProviders(logger, {
         runtimeSettings: config.agentProviderSettings,
       });
@@ -737,6 +820,7 @@ export async function createPaseoDaemon(
       if (voiceMcpBridgeManager) {
         await voiceMcpBridgeManager.stop().catch(() => undefined);
       }
+      await database?.close().catch(() => undefined);
       await new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
@@ -751,11 +835,14 @@ export async function createPaseoDaemon(
       agentManager,
       agentStorage,
       terminalManager,
+      scriptRouteStore,
+      scriptRuntimeStore,
       start,
       stop,
       getListenTarget: () => boundListenTarget,
     };
   } catch (err) {
+    await database?.close().catch(() => undefined);
     throw err;
   }
 }

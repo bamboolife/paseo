@@ -5,6 +5,7 @@ import { resolve, dirname, basename } from "path";
 import { existsSync, realpathSync } from "fs";
 import { open as openFile, stat as statFile } from "fs/promises";
 import { TTLCache } from "@isaacs/ttlcache";
+import { z } from "zod";
 import type { ParsedDiffFile } from "../server/utils/diff-highlighter.js";
 import { parseAndHighlightDiff } from "../server/utils/diff-highlighter.js";
 import { findExecutable } from "./executable.js";
@@ -21,11 +22,16 @@ const READ_ONLY_GIT_ENV: NodeJS.ProcessEnv = {
 const SMALL_OUTPUT_MAX_BUFFER = 20 * 1024 * 1024; // 20MB
 const DEFAULT_PULL_REQUEST_STATUS_CACHE_TTL_MS = 30_000;
 const PULL_REQUEST_STATUS_CACHE_MAX = 1_000;
+const DEFAULT_SHORTSTAT_CACHE_TTL_MS = 15_000;
+const SHORTSTAT_CACHE_MAX = 1_000;
 
 let pullRequestStatusCacheTtlMs = DEFAULT_PULL_REQUEST_STATUS_CACHE_TTL_MS;
 let pullRequestStatusCache = createPullRequestStatusCache(pullRequestStatusCacheTtlMs);
 const pullRequestStatusInFlight = new Map<string, Promise<PullRequestStatusResult>>();
 let cachedGhPath: string | null | undefined = undefined;
+let shortstatCacheTtlMs = DEFAULT_SHORTSTAT_CACHE_TTL_MS;
+let shortstatCache = createShortstatCache(shortstatCacheTtlMs);
+const shortstatInFlight = new Map<string, Promise<CheckoutShortstat | null>>();
 
 function createPullRequestStatusCache(ttlMs: number) {
   return new TTLCache<string, PullRequestStatusResult>({
@@ -35,7 +41,19 @@ function createPullRequestStatusCache(ttlMs: number) {
   });
 }
 
+function createShortstatCache(ttlMs: number) {
+  return new TTLCache<string, CheckoutShortstat | null>({
+    ttl: ttlMs,
+    max: SHORTSTAT_CACHE_MAX,
+    checkAgeOnGet: true,
+  });
+}
+
 function getPullRequestStatusCacheKey(cwd: string): string {
+  return resolve(cwd);
+}
+
+function getShortstatCacheKey(cwd: string): string {
   return resolve(cwd);
 }
 
@@ -61,6 +79,22 @@ export function __resetGhPathCacheForTests(): void {
 
 export function __setGhPathForTests(path: string | null): void {
   cachedGhPath = path;
+}
+
+export function __resetCheckoutShortstatCacheForTests(): void {
+  shortstatCache.clear();
+  shortstatCache.cancelTimer();
+  shortstatCacheTtlMs = DEFAULT_SHORTSTAT_CACHE_TTL_MS;
+  shortstatCache = createShortstatCache(shortstatCacheTtlMs);
+  shortstatInFlight.clear();
+}
+
+export function __setCheckoutShortstatCacheTtlForTests(ttlMs: number): void {
+  shortstatCache.clear();
+  shortstatCache.cancelTimer();
+  shortstatCacheTtlMs = ttlMs;
+  shortstatCache = createShortstatCache(ttlMs);
+  shortstatInFlight.clear();
 }
 
 async function execGit(
@@ -1271,7 +1305,7 @@ export interface CheckoutShortstat {
   deletions: number;
 }
 
-export async function getCheckoutShortstat(
+async function getCheckoutShortstatUncached(
   cwd: string,
   context?: CheckoutContext,
 ): Promise<CheckoutShortstat | null> {
@@ -1348,6 +1382,64 @@ export async function getCheckoutShortstat(
   } catch {
     return null;
   }
+}
+
+function getOrLoadCheckoutShortstat(
+  cwd: string,
+  context?: CheckoutContext,
+): Promise<CheckoutShortstat | null> {
+  const cacheKey = getShortstatCacheKey(cwd);
+  const cached = shortstatCache.get(cacheKey);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+
+  const existing = shortstatInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const load = getCheckoutShortstatUncached(cwd, context)
+    .then((shortstat) => {
+      shortstatCache.set(cacheKey, shortstat);
+      return shortstat;
+    })
+    .finally(() => {
+      shortstatInFlight.delete(cacheKey);
+    });
+
+  shortstatInFlight.set(cacheKey, load);
+  return load;
+}
+
+export async function getCheckoutShortstat(
+  cwd: string,
+  context?: CheckoutContext,
+): Promise<CheckoutShortstat | null> {
+  return getOrLoadCheckoutShortstat(cwd, context);
+}
+
+export function getCachedCheckoutShortstat(cwd: string): CheckoutShortstat | null | undefined {
+  return shortstatCache.get(getShortstatCacheKey(cwd));
+}
+
+export function warmCheckoutShortstatInBackground(
+  cwd: string,
+  context?: CheckoutContext,
+  onComplete?: () => void,
+): void {
+  const cacheKey = getShortstatCacheKey(cwd);
+  if (shortstatCache.get(cacheKey) !== undefined || shortstatInFlight.has(cacheKey)) {
+    return;
+  }
+
+  void getOrLoadCheckoutShortstat(cwd, context)
+    .then(() => {
+      onComplete?.();
+    })
+    .catch(() => {
+      // Non-critical: keep listing path resilient even if git commands fail.
+    });
 }
 
 export async function getCheckoutDiff(
@@ -1506,7 +1598,12 @@ export async function getCheckoutDiff(
       // `git diff -w --name-status` can still report a modified path even when the
       // whitespace-filtered patch and numstat are both empty. Skip emitting a
       // structured placeholder in that case so whitespace-only edits truly disappear.
-      if (ignoreWhitespace && !trackedDiffTruncated && stat === null) {
+      if (
+        ignoreWhitespace &&
+        !trackedDiffTruncated &&
+        change.status.startsWith("M") &&
+        (!stat || (!stat.isBinary && stat.additions === 0 && stat.deletions === 0))
+      ) {
         continue;
       }
 
@@ -1850,12 +1947,73 @@ export interface PullRequestStatus {
   baseRefName: string;
   headRefName: string;
   isMerged: boolean;
+  checks?: PullRequestCheck[];
+  checksStatus?: ChecksStatus;
+  reviewDecision?: ReviewDecision;
 }
 
 export interface PullRequestStatusResult {
   status: PullRequestStatus | null;
   githubFeaturesEnabled: boolean;
 }
+
+export type PullRequestCheck = {
+  name: string;
+  status: "success" | "failure" | "pending" | "skipped" | "cancelled";
+  url: string | null;
+};
+
+export type ChecksStatus = "none" | "pending" | "success" | "failure";
+
+export type ReviewDecision = "approved" | "changes_requested" | "pending" | null;
+
+const CheckRunNodeSchema = z.object({
+  __typename: z.literal("CheckRun"),
+  name: z.string(),
+  conclusion: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+  detailsUrl: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  checkSuite: z
+    .object({
+      workflowRun: z
+        .object({
+          databaseId: z.number().nullable().optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+const StatusContextNodeSchema = z.object({
+  __typename: z.literal("StatusContext"),
+  context: z.string(),
+  state: z.string().nullable().optional(),
+  targetUrl: z.string().nullable().optional(),
+  createdAt: z.string().nullable().optional(),
+});
+
+const StatusCheckRollupNodeSchema = z.discriminatedUnion("__typename", [
+  CheckRunNodeSchema,
+  StatusContextNodeSchema,
+]);
+
+const StatusCheckRollupArraySchema = z.array(z.unknown());
+const LegacyStatusCheckRollupSchema = z.object({
+  contexts: z.array(z.unknown()),
+});
+
+const ReviewDecisionSchema = z
+  .enum(["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"])
+  .nullable()
+  .catch(null);
+
+type CheckRunNode = z.infer<typeof CheckRunNodeSchema>;
+type StatusContextNode = z.infer<typeof StatusContextNodeSchema>;
+
 
 async function resolveGhPath(): Promise<string> {
   if (cachedGhPath === undefined) {
@@ -1886,6 +2044,159 @@ function isGhAuthError(error: unknown): boolean {
     text.includes("bad credentials") ||
     text.includes("http 401")
   );
+}
+
+function mapCheckRunStatus(
+  status: unknown,
+  conclusion: unknown,
+): PullRequestCheck["status"] {
+  if (status !== "COMPLETED") {
+    return "pending";
+  }
+
+  switch (conclusion) {
+    case "SUCCESS":
+      return "success";
+    case "FAILURE":
+    case "TIMED_OUT":
+    case "ACTION_REQUIRED":
+      return "failure";
+    case "CANCELLED":
+      return "cancelled";
+    case "SKIPPED":
+    case "NEUTRAL":
+      return "skipped";
+    default:
+      return "pending";
+  }
+}
+
+function mapStatusContextState(state: unknown): PullRequestCheck["status"] {
+  switch (state) {
+    case "SUCCESS":
+      return "success";
+    case "FAILURE":
+    case "ERROR":
+      return "failure";
+    case "EXPECTED":
+    case "PENDING":
+      return "pending";
+    default:
+      return "pending";
+  }
+}
+
+function getCheckRunRecency(context: CheckRunNode): number {
+  const workflowRunId = context.checkSuite?.workflowRun?.databaseId;
+  if (typeof workflowRunId === "number") {
+    return workflowRunId;
+  }
+
+  const timestamp =
+    typeof context.completedAt === "string"
+      ? context.completedAt
+      : typeof context.startedAt === "string"
+        ? context.startedAt
+        : null;
+  if (!timestamp) {
+    return 0;
+  }
+
+  const time = Date.parse(timestamp);
+  return Number.isNaN(time) ? 0 : time;
+}
+
+function getStatusContextRecency(context: StatusContextNode): number {
+  if (typeof context.createdAt !== "string" || context.createdAt.length === 0) {
+    return 0;
+  }
+
+  const time = Date.parse(context.createdAt);
+  return Number.isNaN(time) ? 0 : time;
+}
+
+export function parseStatusCheckRollup(value: unknown): PullRequestCheck[] {
+  const directContexts = StatusCheckRollupArraySchema.safeParse(value);
+  if (!directContexts.success) {
+    const legacyContexts = LegacyStatusCheckRollupSchema.safeParse(value);
+    if (!legacyContexts.success) {
+      return [];
+    }
+
+    return parseStatusCheckRollup(legacyContexts.data.contexts);
+  }
+  const contexts = directContexts.data;
+
+  const dedupedChecks = new Map<
+    string,
+    PullRequestCheck & {
+      recency: number;
+    }
+  >();
+
+  for (const entry of contexts) {
+    const parsed = StatusCheckRollupNodeSchema.safeParse(entry);
+    if (!parsed.success) {
+      continue;
+    }
+
+    const context = parsed.data;
+    let check: (PullRequestCheck & { recency: number }) | null = null;
+
+    if (context.__typename === "CheckRun") {
+      check = {
+        name: context.name,
+        status: mapCheckRunStatus(context.status, context.conclusion),
+        url: typeof context.detailsUrl === "string" ? context.detailsUrl : null,
+        recency: getCheckRunRecency(context),
+      };
+    } else if (context.__typename === "StatusContext") {
+      check = {
+        name: context.context,
+        status: mapStatusContextState(context.state),
+        url: typeof context.targetUrl === "string" ? context.targetUrl : null,
+        recency: getStatusContextRecency(context),
+      };
+    }
+
+    if (!check) {
+      continue;
+    }
+
+    const existing = dedupedChecks.get(check.name);
+    if (!existing || check.recency > existing.recency) {
+      dedupedChecks.set(check.name, check);
+    }
+  }
+
+  return Array.from(dedupedChecks.values(), ({ recency: _recency, ...check }) => check);
+}
+
+function computeChecksStatus(checks: PullRequestCheck[]): ChecksStatus {
+  if (checks.length === 0) {
+    return "none";
+  }
+  if (checks.some((check) => check.status === "failure")) {
+    return "failure";
+  }
+  if (checks.some((check) => check.status === "pending")) {
+    return "pending";
+  }
+  return "success";
+}
+
+function mapReviewDecision(value: unknown): ReviewDecision {
+  const reviewDecision = ReviewDecisionSchema.parse(value);
+  if (reviewDecision === "APPROVED") {
+    return "approved";
+  }
+  if (reviewDecision === "CHANGES_REQUESTED") {
+    return "changes_requested";
+  }
+  if (reviewDecision === "REVIEW_REQUIRED") {
+    return "pending";
+  }
+  return null;
 }
 
 async function resolveGitHubRepo(cwd: string): Promise<string | null> {
@@ -2020,7 +2331,7 @@ async function getPullRequestStatusUncached(cwd: string): Promise<PullRequestSta
         "pr",
         "view",
         "--json",
-        "url,title,state,baseRefName,headRefName,mergedAt",
+        "url,title,state,baseRefName,headRefName,mergedAt,statusCheckRollup,reviewDecision",
       ],
       { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
     );
@@ -2038,6 +2349,8 @@ async function getPullRequestStatusUncached(cwd: string): Promise<PullRequestSta
         : typeof pr.state === "string" && pr.state.trim().length > 0
           ? pr.state.toLowerCase()
           : "";
+    const checks = parseStatusCheckRollup(pr.statusCheckRollup);
+    const reviewDecision = mapReviewDecision(pr.reviewDecision);
     return {
       status: {
         url: pr.url,
@@ -2046,6 +2359,9 @@ async function getPullRequestStatusUncached(cwd: string): Promise<PullRequestSta
         baseRefName: pr.baseRefName ?? "",
         headRefName: pr.headRefName ?? head,
         isMerged: mergedAt !== null,
+        checks,
+        checksStatus: computeChecksStatus(checks),
+        reviewDecision,
       },
       githubFeaturesEnabled: true,
     };
@@ -2057,6 +2373,113 @@ async function getPullRequestStatusUncached(cwd: string): Promise<PullRequestSta
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes("no pull requests found") || message.includes("Could not resolve")) {
       return { status: null, githubFeaturesEnabled: true };
+    }
+    throw error;
+  }
+}
+
+export interface GitHubSearchResult {
+  items: Array<{
+    kind: "issue" | "pr";
+    number: number;
+    title: string;
+    url: string;
+    state: string;
+    body: string | null;
+    labels: string[];
+  }>;
+  githubFeaturesEnabled: boolean;
+}
+
+export async function searchGitHubIssuesAndPrs(
+  cwd: string,
+  query: string,
+  limit = 20,
+): Promise<GitHubSearchResult> {
+  await requireGitRepo(cwd);
+  let ghPath: string;
+  try {
+    ghPath = await resolveGhPath();
+  } catch {
+    return { items: [], githubFeaturesEnabled: false };
+  }
+
+  try {
+    const [issuesResult, prsResult] = await Promise.allSettled([
+      execFileAsync(
+        ghPath,
+        [
+          "issue",
+          "list",
+          "--search",
+          query,
+          "--json",
+          "number,title,url,state,body,labels",
+          "--limit",
+          String(limit),
+        ],
+        { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+      ),
+      execFileAsync(
+        ghPath,
+        [
+          "pr",
+          "list",
+          "--search",
+          query,
+          "--json",
+          "number,title,url,state,body,labels",
+          "--limit",
+          String(limit),
+        ],
+        { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+      ),
+    ]);
+
+    const items: GitHubSearchResult["items"] = [];
+
+    if (issuesResult.status === "fulfilled") {
+      const parsed = JSON.parse(issuesResult.value.stdout.trim() || "[]");
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          items.push({
+            kind: "issue",
+            number: item.number,
+            title: item.title ?? "",
+            url: item.url ?? "",
+            state: item.state ?? "",
+            body: item.body ?? null,
+            labels: Array.isArray(item.labels)
+              ? item.labels.map((l: { name?: string }) => l.name ?? "").filter(Boolean)
+              : [],
+          });
+        }
+      }
+    }
+
+    if (prsResult.status === "fulfilled") {
+      const parsed = JSON.parse(prsResult.value.stdout.trim() || "[]");
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          items.push({
+            kind: "pr",
+            number: item.number,
+            title: item.title ?? "",
+            url: item.url ?? "",
+            state: item.state ?? "",
+            body: item.body ?? null,
+            labels: Array.isArray(item.labels)
+              ? item.labels.map((l: { name?: string }) => l.name ?? "").filter(Boolean)
+              : [],
+          });
+        }
+      }
+    }
+
+    return { items, githubFeaturesEnabled: true };
+  } catch (error) {
+    if (isGhAuthError(error)) {
+      return { items: [], githubFeaturesEnabled: false };
     }
     throw error;
   }

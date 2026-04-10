@@ -20,7 +20,7 @@ describe("daemon E2E - timeline window", () => {
     await ctx.cleanup();
   }, 60_000);
 
-  test("canonical tail limit keeps assistant chunks intact at the window boundary", async () => {
+  test("canonical tail limit returns one finalized committed assistant row at the window boundary", async () => {
     const cwd = tmpCwd();
     try {
       const agent = await ctx.client.createAgent({
@@ -30,7 +30,7 @@ describe("daemon E2E - timeline window", () => {
         modeId: "full-access",
       });
 
-      const expected = "1234567890ABCDEFGHIJ";
+      const expected = "READY";
       await ctx.client.sendMessage(agent.id, `Respond with exactly: ${expected}`);
       const finalState = await ctx.client.waitForFinish(agent.id, 5_000);
       expect(finalState.status).toBe("idle");
@@ -38,16 +38,14 @@ describe("daemon E2E - timeline window", () => {
       const timeline = await ctx.client.fetchAgentTimeline(agent.id, {
         direction: "tail",
         limit: 1,
-        projection: "canonical",
       });
 
       const assistantTexts = timeline.entries
         .filter((entry) => entry.item.type === "assistant_message")
         .map((entry) => entry.item.text);
 
-      expect(assistantTexts).toHaveLength(2);
-      expect(assistantTexts.join("")).toBe(expected);
-      expect(timeline.startCursor?.seq).toBeLessThan(timeline.endCursor?.seq ?? 0);
+      expect(assistantTexts).toEqual([expected]);
+      expect(timeline.startSeq).toBe(timeline.endSeq);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -63,17 +61,16 @@ describe("daemon E2E - timeline window", () => {
         modeId: "full-access",
       });
 
-      await ctx.client.sendMessage(agent.id, "Respond with exactly: FIRST-RESPONSE");
+      await ctx.client.sendMessage(agent.id, "Respond with exactly: FIRST");
       expect((await ctx.client.waitForFinish(agent.id, 5_000)).status).toBe("idle");
 
-      const expected = "SECOND-RESPONSE";
+      const expected = "SECOND";
       await ctx.client.sendMessage(agent.id, `Respond with exactly: ${expected}`);
       expect((await ctx.client.waitForFinish(agent.id, 5_000)).status).toBe("idle");
 
       const timeline = await ctx.client.fetchAgentTimeline(agent.id, {
         direction: "tail",
         limit: 1,
-        projection: "canonical",
       });
 
       const assistantTexts = timeline.entries
@@ -82,7 +79,7 @@ describe("daemon E2E - timeline window", () => {
 
       expect(assistantTexts.join("")).toBe(expected);
       expect(timeline.hasOlder).toBe(true);
-      expect(timeline.startCursor?.seq).toBeGreaterThan(1);
+      expect(timeline.startSeq).toBeGreaterThan(1);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

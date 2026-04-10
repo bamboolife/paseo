@@ -56,7 +56,7 @@ describe("useAgentFormState", () => {
       },
     ];
 
-    it("auto-selects the model's default thinking option when none is configured", () => {
+    it("does not auto-select a model on fresh drafts without preferences", () => {
       const resolved = __private__.resolveFormState(
         undefined,
         { provider: "codex" },
@@ -80,14 +80,14 @@ describe("useAgentFormState", () => {
         new Set<string>(),
       );
 
-      expect(resolved.model).toBe("gpt-5.3-codex");
-      expect(resolved.thinkingOptionId).toBe("xhigh");
+      expect(resolved.model).toBe("");
+      expect(resolved.thinkingOptionId).toBe("");
     });
 
-    it("prefers provider defaults on fresh drafts", () => {
+    it("auto-selects the model's default thinking option when model is preferred but thinking is not", () => {
       const resolved = __private__.resolveFormState(
         undefined,
-        { provider: "codex" },
+        { provider: "codex", providerPreferences: { codex: { model: "gpt-5.3-codex" } } },
         codexModels,
         {
           serverId: false,
@@ -115,7 +115,7 @@ describe("useAgentFormState", () => {
     it("falls back to model default when saved thinking preference is invalid", () => {
       const resolved = __private__.resolveFormState(
         undefined,
-        { provider: "codex" },
+        { provider: "codex", providerPreferences: { codex: { model: "gpt-5.3-codex" } } },
         codexModels,
         {
           serverId: false,
@@ -195,7 +195,7 @@ describe("useAgentFormState", () => {
 
     it("keeps an explicit initial thinking option when it is valid", () => {
       const resolved = __private__.resolveFormState(
-        { thinkingOptionId: "low" },
+        { model: "gpt-5.3-codex", thinkingOptionId: "low" },
         { provider: "codex" },
         codexModels,
         {
@@ -221,7 +221,7 @@ describe("useAgentFormState", () => {
       expect(resolved.thinkingOptionId).toBe("low");
     });
 
-    it("leaves thinking unset when the model exposes options without a provider default", () => {
+    it("falls back to the first thinking option when the model exposes options without a provider default", () => {
       const claudeModels: AgentModelDefinition[] = [
         {
           provider: "claude",
@@ -237,7 +237,7 @@ describe("useAgentFormState", () => {
 
       const resolved = __private__.resolveFormState(
         undefined,
-        { provider: "claude" },
+        { provider: "claude", providerPreferences: { claude: { model: "default" } } },
         claudeModels,
         {
           serverId: false,
@@ -259,7 +259,7 @@ describe("useAgentFormState", () => {
       );
 
       expect(resolved.model).toBe("default");
-      expect(resolved.thinkingOptionId).toBe("");
+      expect(resolved.thinkingOptionId).toBe("low");
     });
 
     it("resolves provider only from allowed provider map", () => {

@@ -63,6 +63,7 @@ export function toStoredAgentRecord(
     runtimeInfo,
     features: agent.features,
     persistence,
+    lastError: agent.lastError ?? undefined,
     requiresAttention: agent.attention.requiresAttention,
     attentionReason: agent.attention.requiresAttention ? agent.attention.attentionReason : null,
     attentionTimestamp: agent.attention.requiresAttention

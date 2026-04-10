@@ -1,3 +1,5 @@
+import type pino from "pino";
+
 import type { AgentManager } from "./agent/agent-manager.js";
 import type { AgentSessionConfig } from "./agent/agent-sdk-types.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
@@ -27,6 +29,9 @@ export function attachAgentStoragePersistence(
   const log = getLogger(logger);
   const unsubscribe = agentManager.subscribe((event) => {
     if (event.type !== "agent_state") {
+      return;
+    }
+    if (event.agent.lifecycle === "closed") {
       return;
     }
     void storage.applySnapshot(event.agent).catch((error) => {
@@ -67,6 +72,30 @@ export function buildSessionConfig(record: StoredAgentRecord): AgentSessionConfi
     extra: overrides.extra,
     systemPrompt: overrides.systemPrompt,
     mcpServers: overrides.mcpServers,
+  };
+}
+
+export function toAgentPersistenceHandle(
+  logger: pino.Logger,
+  handle: StoredAgentRecord["persistence"],
+) {
+  if (!handle) {
+    return null;
+  }
+  const provider = handle.provider;
+  if (!isValidAgentProvider(provider)) {
+    logger.warn({ provider }, `Ignoring persistence handle with unknown provider '${provider}'`);
+    return null;
+  }
+  if (!handle.sessionId) {
+    logger.warn("Ignoring persistence handle missing sessionId");
+    return null;
+  }
+  return {
+    provider,
+    sessionId: handle.sessionId,
+    nativeHandle: handle.nativeHandle,
+    metadata: handle.metadata,
   };
 }
 

@@ -14,8 +14,8 @@ export interface ProviderListItem {
 const PROVIDERS: ProviderListItem[] = AGENT_PROVIDER_DEFINITIONS.map((def) => ({
   provider: def.id,
   status: "available",
-  defaultMode: def.defaultModeId ?? "default",
-  modes: def.modes.map((m) => m.label).join(", "),
+  defaultMode: def.defaultModeId ?? "-",
+  modes: def.modes.length > 0 ? def.modes.map((m) => m.label).join(", ") : "-",
 }));
 
 /** Schema for provider ls output */

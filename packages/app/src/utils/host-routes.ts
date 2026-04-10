@@ -99,7 +99,8 @@ export type WorkspaceOpenIntent =
   | { kind: "agent"; agentId: string }
   | { kind: "terminal"; terminalId: string }
   | { kind: "file"; path: string }
-  | { kind: "draft"; draftId: string };
+  | { kind: "draft"; draftId: string }
+  | { kind: "setup"; workspaceId: string };
 
 export function parseWorkspaceOpenIntent(
   value: string | null | undefined,
@@ -136,6 +137,13 @@ export function parseWorkspaceOpenIntent(
     }
     return { kind: "file", path: decodedPath };
   }
+  if (kind === "setup") {
+    const workspaceId = decodeWorkspaceIdFromPathSegment(payload);
+    if (!workspaceId) {
+      return null;
+    }
+    return { kind: "setup", workspaceId };
+  }
 
   return null;
 }
@@ -155,7 +163,13 @@ export function encodeWorkspaceIdForPathSegment(workspaceId: string): string {
   if (!normalized) {
     return "";
   }
-  return toBase64UrlNoPad(normalizeWorkspaceId(normalized));
+  // Numeric string IDs are URL-safe and don't need encoding.
+  // Legacy path-based IDs still get base64-encoded for safety.
+  const id = normalizeWorkspaceId(normalized);
+  if (isPathLikeWorkspaceIdentity(id)) {
+    return toBase64UrlNoPad(id);
+  }
+  return encodeURIComponent(id);
 }
 
 export function decodeWorkspaceIdFromPathSegment(workspaceIdSegment: string): string | null {
@@ -173,6 +187,12 @@ export function decodeWorkspaceIdFromPathSegment(workspaceIdSegment: string): st
   // Legacy: if it already looks like a path after decoding, keep it.
   if (decoded.includes("/") || decoded.includes("\\")) {
     return normalizeWorkspaceId(decoded);
+  }
+
+  // If the segment looks like a plain numeric ID, return it directly.
+  // Do NOT attempt base64 decode on short alphanumeric strings.
+  if (/^\d+$/.test(decoded)) {
+    return decoded;
   }
 
   const base64Decoded = tryDecodeBase64UrlNoPadUtf8(decoded);
@@ -281,6 +301,19 @@ export function buildHostWorkspaceRoute(serverId: string, workspaceId: string) {
   return `/h/${encodeSegment(normalizedServerId)}/workspace/${encodeSegment(encodedWorkspaceId)}` as const;
 }
 
+export function buildHostWorkspaceOpenRoute(
+  serverId: string,
+  workspaceId: string,
+  openIntent: string,
+) {
+  const base = buildHostWorkspaceRoute(serverId, workspaceId);
+  const normalizedOpenIntent = trimNonEmpty(openIntent);
+  if (base === "/" || !normalizedOpenIntent) {
+    return base;
+  }
+  return `${base}?open=${encodeURIComponent(normalizedOpenIntent)}` as const;
+}
+
 export function buildHostAgentDetailRoute(
   serverId: string,
   agentId: string,
@@ -292,11 +325,7 @@ export function buildHostAgentDetailRoute(
     if (!normalizedAgentId) {
       return "/" as const;
     }
-    const base = buildHostWorkspaceRoute(serverId, normalizedWorkspaceId);
-    if (base === "/") {
-      return "/" as const;
-    }
-    return `${base}?open=${encodeURIComponent(`agent:${normalizedAgentId}`)}` as const;
+    return buildHostWorkspaceOpenRoute(serverId, normalizedWorkspaceId, `agent:${normalizedAgentId}`);
   }
   const normalizedServerId = trimNonEmpty(serverId);
   const normalizedAgentId = trimNonEmpty(agentId);
@@ -328,6 +357,23 @@ export function buildHostOpenProjectRoute(serverId: string) {
     return "/" as const;
   }
   return `${base}/open-project` as const;
+}
+
+export function buildHostNewWorkspaceRoute(
+  serverId: string,
+  sourceDirectory: string,
+  options?: { displayName?: string },
+){
+  const base = buildHostRootRoute(serverId);
+  if (base === "/") {
+    return "/" as const;
+  }
+  const params = new URLSearchParams();
+  params.set("dir", sourceDirectory);
+  if (options?.displayName) {
+    params.set("name", options.displayName);
+  }
+  return `${base}/new?${params.toString()}` as const;
 }
 
 export function buildHostSettingsRoute(serverId: string) {

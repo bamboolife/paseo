@@ -1103,7 +1103,6 @@ export class ClaudeAgentClient implements AgentClient {
 
   async listModels(_options?: ListModelsOptions): Promise<AgentModelDefinition[]> {
     return getClaudeModels();
-
   }
 
   async listPersistedAgents(

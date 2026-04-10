@@ -253,7 +253,27 @@ const NonNullUnknownSchema = z.union([
   z.object({}).passthrough(),
 ]);
 
+const WorktreeSetupCommandSnapshotSchema = z.object({
+  index: z.number().int().positive(),
+  command: z.string(),
+  cwd: z.string(),
+  log: z.string(),
+  status: z.enum(["running", "completed", "failed"]),
+  exitCode: z.number().nullable(),
+  durationMs: z.number().nonnegative().optional(),
+});
+
+const WorktreeSetupDetailPayloadSchema = z.object({
+  type: z.literal("worktree_setup"),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  log: z.string(),
+  commands: z.array(WorktreeSetupCommandSnapshotSchema),
+  truncated: z.boolean().optional(),
+});
+
 const ToolCallDetailPayloadSchema: z.ZodType<ToolCallDetail> = z.discriminatedUnion("type", [
+  WorktreeSetupDetailPayloadSchema,
   z.object({
     type: z.literal("shell"),
     command: z.string(),
@@ -311,23 +331,6 @@ const ToolCallDetailPayloadSchema: z.ZodType<ToolCallDetail> = z.discriminatedUn
     codeText: z.string().optional(),
     bytes: z.number().optional(),
     durationMs: z.number().optional(),
-  }),
-  z.object({
-    type: z.literal("worktree_setup"),
-    worktreePath: z.string(),
-    branchName: z.string(),
-    log: z.string(),
-    commands: z.array(
-      z.object({
-        index: z.number().int().positive(),
-        command: z.string(),
-        cwd: z.string(),
-        status: z.enum(["running", "completed", "failed"]),
-        exitCode: z.number().nullable(),
-        durationMs: z.number().nonnegative().optional(),
-      }),
-    ),
-    truncated: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("sub_agent"),
@@ -668,7 +671,7 @@ export const FetchWorkspacesRequestMessageSchema = z.object({
   filter: z
     .object({
       query: z.string().optional(),
-      projectId: z.string().optional(),
+      projectId: z.union([z.string(), z.number()]).transform(String).optional(),
       idPrefix: z.string().optional(),
     })
     .optional(),
@@ -767,6 +770,7 @@ export type GitSetupOptions = z.infer<typeof GitSetupOptionsSchema>;
 export const CreateAgentRequestMessageSchema = z.object({
   type: z.literal("create_agent_request"),
   config: AgentSessionConfigSchema,
+  workspaceId: z.union([z.string(), z.number()]).transform(String).optional(),
   worktreeName: z.string().optional(),
   initialPrompt: z.string().optional(),
   clientMessageId: z.string().optional(),
@@ -850,22 +854,27 @@ export const ShutdownServerRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
-export const AgentTimelineCursorSchema = z.object({
-  epoch: z.string(),
-  seq: z.number().int().nonnegative(),
-});
+export const AgentTimelineCursorSchema = z
+  .object({
+    seq: z.number().int().nonnegative(),
+    // COMPAT(timeline): retain legacy cursor epoch for older clients.
+    epoch: z.string().optional(),
+  })
+  ;
 
-export const FetchAgentTimelineRequestMessageSchema = z.object({
-  type: z.literal("fetch_agent_timeline_request"),
-  agentId: z.string(),
-  requestId: z.string(),
-  direction: z.enum(["tail", "before", "after"]).optional(),
-  cursor: AgentTimelineCursorSchema.optional(),
-  // 0 means "all matching rows for this query window".
-  limit: z.number().int().nonnegative().optional(),
-  // Default should be projected for app timeline loading.
-  projection: z.enum(["projected", "canonical"]).optional(),
-});
+export const FetchAgentTimelineRequestMessageSchema = z
+  .object({
+    type: z.literal("fetch_agent_timeline_request"),
+    agentId: z.string(),
+    requestId: z.string(),
+    direction: z.enum(["tail", "before", "after"]).optional(),
+    cursor: AgentTimelineCursorSchema.optional(),
+    // 0 means "all matching rows for this query window".
+    limit: z.number().int().nonnegative().optional(),
+    // COMPAT(timeline): retain removed projection so older clients can still send it.
+    projection: z.enum(["canonical", "projected"]).optional(),
+  })
+  ;
 
 export const SetAgentModeRequestMessageSchema = z.object({
   type: z.literal("set_agent_mode_request"),
@@ -1102,6 +1111,24 @@ export const BranchSuggestionsRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const GitHubSearchItemSchema = z.object({
+  kind: z.enum(["issue", "pr"]),
+  number: z.number(),
+  title: z.string(),
+  url: z.string(),
+  state: z.string(),
+  body: z.string().nullable(),
+  labels: z.array(z.string()),
+});
+
+export const GitHubSearchRequestSchema = z.object({
+  type: z.literal("github_search_request"),
+  cwd: z.string(),
+  query: z.string(),
+  limit: z.number().int().min(1).max(50).optional(),
+  requestId: z.string(),
+});
+
 export const DirectorySuggestionsRequestSchema = z.object({
   type: z.literal("directory_suggestions_request"),
   query: z.string(),
@@ -1133,6 +1160,13 @@ export const CreatePaseoWorktreeRequestSchema = z.object({
   worktreeSlug: z.string().optional(),
   requestId: z.string(),
 });
+
+export const WorkspaceSetupStatusRequestSchema = z.object({
+  type: z.literal("workspace_setup_status_request"),
+  workspaceId: z.string(),
+  requestId: z.string(),
+});
+
 
 // TODO(2026-07): Remove once most clients are on >=0.1.50 and support arbitrary editor ids.
 export const LEGACY_EDITOR_TARGET_IDS = [
@@ -1186,7 +1220,7 @@ export const OpenProjectRequestSchema = z.object({
 
 export const ArchiveWorkspaceRequestSchema = z.object({
   type: z.literal("archive_workspace_request"),
-  workspaceId: z.string(),
+  workspaceId: z.union([z.string(), z.number()]).transform(String),
   requestId: z.string(),
 });
 
@@ -1336,6 +1370,16 @@ export const CreateTerminalRequestSchema = z.object({
   type: z.literal("create_terminal_request"),
   cwd: z.string(),
   name: z.string().optional(),
+  agentId: z.string().optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  requestId: z.string(),
+});
+
+export const StartWorkspaceScriptRequestSchema = z.object({
+  type: z.literal("start_workspace_script_request"),
+  workspaceId: z.string(),
+  scriptName: z.string(),
   requestId: z.string(),
 });
 
@@ -1436,10 +1480,12 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   StashListRequestSchema,
   ValidateBranchRequestSchema,
   BranchSuggestionsRequestSchema,
+  GitHubSearchRequestSchema,
   DirectorySuggestionsRequestSchema,
   PaseoWorktreeListRequestSchema,
   PaseoWorktreeArchiveRequestSchema,
   CreatePaseoWorktreeRequestSchema,
+  WorkspaceSetupStatusRequestSchema,
   ListAvailableEditorsRequestSchema,
   OpenInEditorRequestSchema,
   OpenProjectRequestSchema,
@@ -1456,6 +1502,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   SubscribeTerminalsRequestSchema,
   UnsubscribeTerminalsRequestSchema,
   CreateTerminalRequestSchema,
+  StartWorkspaceScriptRequestSchema,
   SubscribeTerminalRequestSchema,
   UnsubscribeTerminalRequestSchema,
   TerminalInputSchema,
@@ -1811,13 +1858,29 @@ export const ProjectPlacementPayloadSchema = z.object({
   checkout: ProjectCheckoutLitePayloadSchema,
 });
 
+export const WorkspaceScriptLifecycleSchema = z.enum(["running", "stopped"]);
+export const WorkspaceScriptHealthSchema = z.enum(["healthy", "unhealthy"]);
+
+export const WorkspaceScriptPayloadSchema = z.object({
+  scriptName: z.string(),
+  type: z.enum(["script", "service"]).optional().default("service"),
+  hostname: z.string(),
+  port: z.number().int().positive().nullable(),
+  url: z.string().nullable(),
+  lifecycle: WorkspaceScriptLifecycleSchema,
+  health: WorkspaceScriptHealthSchema.nullable(),
+  exitCode: z.number().nullable().optional().default(null),
+});
+
 export const WorkspaceDescriptorPayloadSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
+  id: z.union([z.string(), z.number()]).transform(String),
+  projectId: z.union([z.string(), z.number()]).transform(String),
   projectDisplayName: z.string(),
   projectRootPath: z.string(),
-  projectKind: z.enum(["git", "non_git"]),
-  workspaceKind: z.enum(["local_checkout", "worktree", "directory"]),
+  workspaceDirectory: z.string(),
+  projectKind: z.enum(["git", "non_git", "directory"]),
+  // COMPAT(workspaces): keep legacy directory workspace kind parseable.
+  workspaceKind: z.enum(["directory", "local_checkout", "checkout", "worktree"]),
   name: z.string(),
   status: WorkspaceStateBucketSchema,
   activityAt: z.string().nullable(),
@@ -1828,6 +1891,7 @@ export const WorkspaceDescriptorPayloadSchema = z.object({
     })
     .nullable()
     .optional(),
+  scripts: z.array(WorkspaceScriptPayloadSchema).default([]),
 });
 
 export const AgentUpdateMessageSchema = z.object({
@@ -1845,17 +1909,20 @@ export const AgentUpdateMessageSchema = z.object({
   ]),
 });
 
-export const AgentStreamMessageSchema = z.object({
-  type: z.literal("agent_stream"),
-  payload: z.object({
-    agentId: z.string(),
-    event: AgentStreamEventPayloadSchema,
-    timestamp: z.string(),
-    // Present for timeline events. Maps 1:1 to canonical in-memory timeline rows.
-    seq: z.number().int().nonnegative().optional(),
-    epoch: z.string().optional(),
-  }),
-});
+export const AgentStreamMessageSchema = z
+  .object({
+    type: z.literal("agent_stream"),
+    payload: z.object({
+      agentId: z.string(),
+      event: AgentStreamEventPayloadSchema,
+      timestamp: z.string(),
+      // Present only for committed timeline events.
+      seq: z.number().int().nonnegative().optional(),
+      // COMPAT(timeline): retain removed epoch for older clients.
+      epoch: z.string().optional(),
+    }),
+  })
+  ;
 
 export const AgentStatusMessageSchema = z.object({
   type: z.literal("agent_status"),
@@ -1915,9 +1982,42 @@ export const WorkspaceUpdateMessageSchema = z.object({
     }),
     z.object({
       kind: z.literal("remove"),
-      id: z.string(),
+      id: z.union([z.string(), z.number()]).transform(String),
     }),
   ]),
+});
+
+export const ScriptStatusUpdateMessageSchema = z.object({
+  type: z.literal("script_status_update"),
+  payload: z.object({
+    workspaceId: z.string(),
+    scripts: z.array(WorkspaceScriptPayloadSchema),
+  }),
+});
+
+export const WorkspaceSetupProgressMessageSchema = z.object({
+  type: z.literal("workspace_setup_progress"),
+  payload: z.object({
+    workspaceId: z.string(),
+    status: z.enum(["running", "completed", "failed"]),
+    detail: WorktreeSetupDetailPayloadSchema,
+    error: z.string().nullable(),
+  }),
+});
+
+export const WorkspaceSetupSnapshotSchema = z.object({
+  status: z.enum(["running", "completed", "failed"]),
+  detail: WorktreeSetupDetailPayloadSchema,
+  error: z.string().nullable(),
+});
+
+export const WorkspaceSetupStatusResponseMessageSchema = z.object({
+  type: z.literal("workspace_setup_status_response"),
+  payload: z.object({
+    requestId: z.string(),
+    workspaceId: z.string(),
+    snapshot: WorkspaceSetupSnapshotSchema.nullable(),
+  }),
 });
 
 export const OpenProjectResponseMessageSchema = z.object({
@@ -1925,6 +2025,17 @@ export const OpenProjectResponseMessageSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     workspace: WorkspaceDescriptorPayloadSchema.nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const StartWorkspaceScriptResponseMessageSchema = z.object({
+  type: z.literal("start_workspace_script_response"),
+  payload: z.object({
+    requestId: z.string(),
+    workspaceId: z.string(),
+    scriptName: z.string(),
+    terminalId: z.string().nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -1950,7 +2061,7 @@ export const ArchiveWorkspaceResponseMessageSchema = z.object({
   type: z.literal("archive_workspace_response"),
   payload: z.object({
     requestId: z.string(),
-    workspaceId: z.string(),
+    workspaceId: z.union([z.string(), z.number()]).transform(String),
     archivedAt: z.string().nullable(),
     error: z.string().nullable(),
   }),
@@ -1966,46 +2077,75 @@ export const FetchAgentResponseMessageSchema = z.object({
   }),
 });
 
-const AgentTimelineSeqRangeSchema = z.object({
+const TimelineProjectionKindSchema = z.enum(["assistant_merge", "tool_lifecycle"]);
+
+const TimelineSeqRangeSchema = z.object({
   startSeq: z.number().int().nonnegative(),
   endSeq: z.number().int().nonnegative(),
 });
 
-export const AgentTimelineEntryPayloadSchema = z.object({
-  provider: AgentProviderSchema,
-  item: AgentTimelineItemPayloadSchema,
-  timestamp: z.string(),
-  seqStart: z.number().int().nonnegative(),
-  seqEnd: z.number().int().nonnegative(),
-  sourceSeqRanges: z.array(AgentTimelineSeqRangeSchema),
-  collapsed: z.array(z.enum(["assistant_merge", "tool_lifecycle"])),
-});
+export const AgentTimelineEntryPayloadSchema = z
+  .object({
+    provider: AgentProviderSchema,
+    item: AgentTimelineItemPayloadSchema,
+    timestamp: z.string(),
+    seq: z.number().int().nonnegative().optional(),
+    // COMPAT(timeline): retain legacy projected timeline fields.
+    seqStart: z.number().int().nonnegative().optional(),
+    seqEnd: z.number().int().nonnegative().optional(),
+    sourceSeqRanges: z.array(TimelineSeqRangeSchema).optional(),
+    collapsed: z.array(TimelineProjectionKindSchema).optional(),
+  })
+  .transform((entry, ctx) => {
+    const seq = entry.seq ?? entry.seqEnd ?? entry.seqStart;
+    if (typeof seq !== "number") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Agent timeline entry must include seq or legacy seqStart/seqEnd",
+      });
+      return z.NEVER;
+    }
 
-export const FetchAgentTimelineResponseMessageSchema = z.object({
-  type: z.literal("fetch_agent_timeline_response"),
-  payload: z.object({
-    requestId: z.string(),
-    agentId: z.string(),
-    agent: AgentSnapshotPayloadSchema.nullable(),
-    direction: z.enum(["tail", "before", "after"]),
-    projection: z.enum(["projected", "canonical"]),
-    epoch: z.string(),
-    reset: z.boolean(),
-    staleCursor: z.boolean(),
-    gap: z.boolean(),
-    window: z.object({
-      minSeq: z.number().int().nonnegative(),
-      maxSeq: z.number().int().nonnegative(),
-      nextSeq: z.number().int().nonnegative(),
-    }),
-    startCursor: AgentTimelineCursorSchema.nullable(),
-    endCursor: AgentTimelineCursorSchema.nullable(),
-    hasOlder: z.boolean(),
-    hasNewer: z.boolean(),
-    entries: z.array(AgentTimelineEntryPayloadSchema),
-    error: z.string().nullable(),
-  }),
-});
+    return {
+      ...entry,
+      seq,
+    };
+  });
+
+export const FetchAgentTimelineResponseMessageSchema = z
+  .object({
+    type: z.literal("fetch_agent_timeline_response"),
+    payload: z
+      .object({
+        requestId: z.string(),
+        agentId: z.string(),
+        agent: AgentSnapshotPayloadSchema.nullable(),
+        direction: z.enum(["tail", "before", "after"]),
+        startSeq: z.number().int().nonnegative().nullable().optional(),
+        endSeq: z.number().int().nonnegative().nullable().optional(),
+        hasOlder: z.boolean().optional(),
+        hasNewer: z.boolean().optional(),
+        entries: z.array(AgentTimelineEntryPayloadSchema),
+        error: z.string().nullable(),
+        // COMPAT(timeline): retain legacy response baggage for older clients.
+        epoch: z.string().optional(),
+        reset: z.boolean().optional(),
+        staleCursor: z.boolean().optional(),
+        gap: z.unknown().optional(),
+        window: z.unknown().optional(),
+        startCursor: AgentTimelineCursorSchema.nullable().optional(),
+        endCursor: AgentTimelineCursorSchema.nullable().optional(),
+        projection: z.enum(["canonical", "projected"]).optional(),
+      })
+      .transform((payload) => ({
+        ...payload,
+        startSeq: payload.startSeq ?? payload.startCursor?.seq ?? null,
+        endSeq: payload.endSeq ?? payload.endCursor?.seq ?? null,
+        hasOlder: payload.hasOlder ?? false,
+        hasNewer: payload.hasNewer ?? false,
+      })),
+  })
+  ;
 
 export const SendAgentMessageResponseMessageSchema = z.object({
   type: z.literal("send_agent_message_response"),
@@ -2231,6 +2371,17 @@ const CheckoutPrStatusSchema = z.object({
   baseRefName: z.string(),
   headRefName: z.string(),
   isMerged: z.boolean(),
+  checks: z
+    .array(
+      z.object({
+        name: z.string(),
+        status: z.string(),
+        url: z.string().nullable(),
+      }),
+    )
+    .optional(),
+  checksStatus: z.string().optional(),
+  reviewDecision: z.string().nullable().optional(),
 });
 
 export const CheckoutPrStatusResponseSchema = z.object({
@@ -2307,6 +2458,16 @@ export const BranchSuggestionsResponseSchema = z.object({
   type: z.literal("branch_suggestions_response"),
   payload: z.object({
     branches: z.array(z.string()),
+    error: z.string().nullable(),
+    requestId: z.string(),
+  }),
+});
+
+export const GitHubSearchResponseSchema = z.object({
+  type: z.literal("github_search_response"),
+  payload: z.object({
+    items: z.array(GitHubSearchItemSchema),
+    githubFeaturesEnabled: z.boolean(),
     error: z.string().nullable(),
     requestId: z.string(),
   }),
@@ -2520,6 +2681,7 @@ const TerminalInfoSchema = z.object({
   id: z.string(),
   name: z.string(),
   cwd: z.string(),
+  title: z.string().optional(),
 });
 
 export const TerminalCellSchema = z
@@ -2557,6 +2719,7 @@ export const TerminalStateSchema = z
     grid: z.array(z.array(TerminalCellSchema)),
     scrollback: z.array(z.array(TerminalCellSchema)),
     cursor: TerminalCursorSchema,
+    title: z.string().optional(),
   })
   .strict();
 
@@ -2646,11 +2809,15 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ArtifactMessageSchema,
   AgentUpdateMessageSchema,
   WorkspaceUpdateMessageSchema,
+  ScriptStatusUpdateMessageSchema,
+  WorkspaceSetupProgressMessageSchema,
+  WorkspaceSetupStatusResponseMessageSchema,
   AgentStreamMessageSchema,
   AgentStatusMessageSchema,
   FetchAgentsResponseMessageSchema,
   FetchWorkspacesResponseMessageSchema,
   OpenProjectResponseMessageSchema,
+  StartWorkspaceScriptResponseMessageSchema,
   ListAvailableEditorsResponseMessageSchema,
   OpenInEditorResponseMessageSchema,
   ArchiveWorkspaceResponseMessageSchema,
@@ -2685,6 +2852,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   StashListResponseSchema,
   ValidateBranchResponseSchema,
   BranchSuggestionsResponseSchema,
+  GitHubSearchResponseSchema,
   DirectorySuggestionsResponseSchema,
   PaseoWorktreeListResponseSchema,
   PaseoWorktreeArchiveResponseSchema,
@@ -2744,19 +2912,31 @@ export type ServerInfoStatusPayload = z.infer<typeof ServerInfoStatusPayloadSche
 export type RpcErrorMessage = z.infer<typeof RpcErrorMessageSchema>;
 export type ArtifactMessage = z.infer<typeof ArtifactMessageSchema>;
 export type AgentUpdateMessage = z.infer<typeof AgentUpdateMessageSchema>;
+export type WorkspaceSetupProgressMessage = z.infer<typeof WorkspaceSetupProgressMessageSchema>;
+export type WorkspaceSetupSnapshot = z.infer<typeof WorkspaceSetupSnapshotSchema>;
+export type WorkspaceSetupStatusResponseMessage = z.infer<
+  typeof WorkspaceSetupStatusResponseMessageSchema
+>;
 export type AgentStreamMessage = z.infer<typeof AgentStreamMessageSchema>;
 export type AgentStatusMessage = z.infer<typeof AgentStatusMessageSchema>;
 export type ProjectCheckoutLitePayload = z.infer<typeof ProjectCheckoutLitePayloadSchema>;
 export type ProjectPlacementPayload = z.infer<typeof ProjectPlacementPayloadSchema>;
 export type WorkspaceStateBucket = z.infer<typeof WorkspaceStateBucketSchema>;
 export type WorkspaceDescriptorPayload = z.infer<typeof WorkspaceDescriptorPayloadSchema>;
+export type WorkspaceScriptLifecycle = z.infer<typeof WorkspaceScriptLifecycleSchema>;
+export type WorkspaceScriptHealth = z.infer<typeof WorkspaceScriptHealthSchema>;
+export type WorkspaceScriptPayload = z.infer<typeof WorkspaceScriptPayloadSchema>;
 export type KnownEditorTargetId = z.infer<typeof KnownEditorTargetIdSchema>;
 export type LegacyEditorTargetId = z.infer<typeof LegacyEditorTargetIdSchema>;
 export type EditorTargetId = LiteralUnion<KnownEditorTargetId, string>;
 export type EditorTargetDescriptorPayload = z.infer<typeof EditorTargetDescriptorPayloadSchema>;
 export type FetchAgentsResponseMessage = z.infer<typeof FetchAgentsResponseMessageSchema>;
 export type FetchWorkspacesResponseMessage = z.infer<typeof FetchWorkspacesResponseMessageSchema>;
+export type ScriptStatusUpdateMessage = z.infer<typeof ScriptStatusUpdateMessageSchema>;
 export type OpenProjectResponseMessage = z.infer<typeof OpenProjectResponseMessageSchema>;
+export type StartWorkspaceScriptResponseMessage = z.infer<
+  typeof StartWorkspaceScriptResponseMessageSchema
+>;
 export type ListAvailableEditorsResponseMessage = z.infer<
   typeof ListAvailableEditorsResponseMessageSchema
 >;
@@ -2913,12 +3093,16 @@ export type ValidateBranchRequest = z.infer<typeof ValidateBranchRequestSchema>;
 export type ValidateBranchResponse = z.infer<typeof ValidateBranchResponseSchema>;
 export type BranchSuggestionsRequest = z.infer<typeof BranchSuggestionsRequestSchema>;
 export type BranchSuggestionsResponse = z.infer<typeof BranchSuggestionsResponseSchema>;
+export type GitHubSearchItem = z.infer<typeof GitHubSearchItemSchema>;
+export type GitHubSearchRequest = z.infer<typeof GitHubSearchRequestSchema>;
+export type GitHubSearchResponse = z.infer<typeof GitHubSearchResponseSchema>;
 export type DirectorySuggestionsRequest = z.infer<typeof DirectorySuggestionsRequestSchema>;
 export type DirectorySuggestionsResponse = z.infer<typeof DirectorySuggestionsResponseSchema>;
 export type PaseoWorktreeListRequest = z.infer<typeof PaseoWorktreeListRequestSchema>;
 export type PaseoWorktreeListResponse = z.infer<typeof PaseoWorktreeListResponseSchema>;
 export type PaseoWorktreeArchiveRequest = z.infer<typeof PaseoWorktreeArchiveRequestSchema>;
 export type PaseoWorktreeArchiveResponse = z.infer<typeof PaseoWorktreeArchiveResponseSchema>;
+export type WorkspaceSetupStatusRequest = z.infer<typeof WorkspaceSetupStatusRequestSchema>;
 export type ListAvailableEditorsRequest = z.infer<typeof ListAvailableEditorsRequestSchema>;
 export type OpenInEditorRequest = z.infer<typeof OpenInEditorRequestSchema>;
 export type OpenProjectRequest = z.infer<typeof OpenProjectRequestSchema>;
@@ -2946,6 +3130,8 @@ export type UnsubscribeTerminalsRequest = z.infer<typeof UnsubscribeTerminalsReq
 export type TerminalsChanged = z.infer<typeof TerminalsChangedSchema>;
 export type CreateTerminalRequest = z.infer<typeof CreateTerminalRequestSchema>;
 export type CreateTerminalResponse = z.infer<typeof CreateTerminalResponseSchema>;
+export type StartWorkspaceScriptRequest = z.infer<typeof StartWorkspaceScriptRequestSchema>;
+export type StartWorkspaceScriptResponse = z.infer<typeof StartWorkspaceScriptResponseMessageSchema>;
 export type SubscribeTerminalRequest = z.infer<typeof SubscribeTerminalRequestSchema>;
 export type SubscribeTerminalResponse = z.infer<typeof SubscribeTerminalResponseSchema>;
 export type UnsubscribeTerminalRequest = z.infer<typeof UnsubscribeTerminalRequestSchema>;

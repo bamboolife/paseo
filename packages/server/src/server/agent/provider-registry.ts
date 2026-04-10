@@ -9,10 +9,13 @@ import type {
 import type { AgentProviderRuntimeSettingsMap } from "./provider-launch-config.js";
 import type { Logger } from "pino";
 
+import { AiderAgentClient } from "./providers/aider-agent.js";
+import { AmpAgentClient } from "./providers/amp-agent.js";
 import { ClaudeAgentClient } from "./providers/claude-agent.js";
 import { CodexAppServerAgentClient } from "./providers/codex-app-server-agent.js";
-import { OpenCodeAgentClient, OpenCodeServerManager } from "./providers/opencode-agent.js";
 import { CopilotACPAgentClient } from "./providers/copilot-acp-agent.js";
+import { GeminiAgentClient } from "./providers/gemini-agent.js";
+import { OpenCodeAgentClient, OpenCodeServerManager } from "./providers/opencode-agent.js";
 import { PiACPAgentClient } from "./providers/pi-acp-agent.js";
 
 import {
@@ -47,13 +50,15 @@ const PROVIDER_CLIENT_FACTORIES: Record<string, ProviderClientFactory> = {
       runtimeSettings: runtimeSettings?.claude,
     }),
   codex: (logger, runtimeSettings) => new CodexAppServerAgentClient(logger, runtimeSettings?.codex),
+  gemini: (_logger, runtimeSettings) => new GeminiAgentClient(runtimeSettings?.gemini),
+  amp: (_logger, runtimeSettings) => new AmpAgentClient(runtimeSettings?.amp),
+  aider: (_logger, runtimeSettings) => new AiderAgentClient(runtimeSettings?.aider),
   copilot: (logger, runtimeSettings) =>
     new CopilotACPAgentClient({
       logger,
       runtimeSettings: runtimeSettings?.copilot,
     }),
-  opencode: (logger, runtimeSettings) =>
-    new OpenCodeAgentClient(logger, runtimeSettings?.opencode),
+  opencode: (logger, runtimeSettings) => new OpenCodeAgentClient(logger, runtimeSettings?.opencode),
   pi: (logger, runtimeSettings) => new PiACPAgentClient({ logger, runtimeSettings: runtimeSettings?.pi }),
 };
 
@@ -99,10 +104,7 @@ export function createAllClients(
 ): Record<AgentProvider, AgentClient> {
   const registry = buildProviderRegistry(logger, options);
   return Object.fromEntries(
-    Object.entries(registry).map(([provider, definition]) => [
-      provider,
-      definition.createClient(logger),
-    ]),
+    Object.entries(registry).map(([provider, definition]) => [provider, definition.createClient(logger)]),
   ) as Record<AgentProvider, AgentClient>;
 }
 

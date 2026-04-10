@@ -213,6 +213,137 @@ describe("DaemonClient", () => {
     expect(client.getConnectionState().status).toBe("disposed");
   });
 
+  test("normalizes workspace_setup_progress into a workspace-scoped daemon event", async () => {
+    const logger = createMockLogger();
+    const mock = createMockTransport();
+
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger,
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const events: Array<Parameters<Parameters<typeof client.subscribe>[0]>[0]> = [];
+    client.subscribe((event) => {
+      events.push(event);
+    });
+
+    const connectPromise = client.connect();
+    mock.triggerOpen();
+    await connectPromise;
+
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "workspace_setup_progress",
+        payload: {
+          workspaceId: "/tmp/project/.paseo/worktrees/feature-a",
+          status: "running",
+          detail: {
+            type: "worktree_setup",
+            worktreePath: "/tmp/project/.paseo/worktrees/feature-a",
+            branchName: "feature-a",
+            log: "phase-one\n",
+            commands: [
+              {
+                index: 1,
+                command: "npm install",
+                cwd: "/tmp/project/.paseo/worktrees/feature-a",
+                log: "phase-one\n",
+                status: "running",
+                exitCode: null,
+              },
+            ],
+          },
+          error: null,
+        },
+      }),
+    );
+
+    expect(events).toContainEqual({
+      type: "workspace_setup_progress",
+      workspaceId: "/tmp/project/.paseo/worktrees/feature-a",
+      payload: {
+        workspaceId: "/tmp/project/.paseo/worktrees/feature-a",
+        status: "running",
+        detail: {
+          type: "worktree_setup",
+          worktreePath: "/tmp/project/.paseo/worktrees/feature-a",
+          branchName: "feature-a",
+          log: "phase-one\n",
+          commands: [
+            {
+              index: 1,
+              command: "npm install",
+              cwd: "/tmp/project/.paseo/worktrees/feature-a",
+              log: "phase-one\n",
+              status: "running",
+              exitCode: null,
+            },
+          ],
+        },
+        error: null,
+      },
+    });
+  });
+
+  test("sends create_agent_request with string workspace ids", async () => {
+    const logger = createMockLogger();
+    const mock = createMockTransport();
+
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      logger,
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen();
+    await connectPromise;
+
+    const createPromise = client.createAgent({
+      provider: "codex",
+      cwd: "/tmp/project/.paseo/worktrees/feature-a",
+      workspaceId: "/tmp/project/.paseo/worktrees/feature-a",
+      title: "Compat agent",
+      modeId: "default",
+    });
+
+    expect(mock.sent).toHaveLength(1);
+    const request = JSON.parse(String(mock.sent[0])) as {
+      type: "session";
+      message: {
+        type: "create_agent_request";
+        requestId: string;
+        workspaceId: string;
+      };
+    };
+    expect(request.message).toEqual(
+      expect.objectContaining({
+        type: "create_agent_request",
+        workspaceId: "/tmp/project/.paseo/worktrees/feature-a",
+      }),
+    );
+
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "status",
+        payload: {
+          status: "agent_create_failed",
+          requestId: request.message.requestId,
+          error: "compat test sentinel",
+        },
+      }),
+    );
+
+    await expect(createPromise).rejects.toThrow("compat test sentinel");
+  });
+
   test("sends explicit shutdown_server_request via shutdownServer", async () => {
     const logger = createMockLogger();
     const mock = createMockTransport();
@@ -1759,24 +1890,15 @@ describe("DaemonClient", () => {
           agentId: "agent_cli",
           agent: null,
           direction: "tail",
-          projection: "projected",
-          epoch: "epoch-1",
-          reset: false,
-          staleCursor: false,
-          gap: false,
-          window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
-          startCursor: { epoch: "epoch-1", seq: 1 },
-          endCursor: { epoch: "epoch-1", seq: 1 },
+          startSeq: 1,
+          endSeq: 1,
           hasOlder: false,
           hasNewer: false,
           entries: [
             {
               timestamp: "2026-02-08T20:20:00.000Z",
               provider: "codex",
-              seqStart: 1,
-              seqEnd: 1,
-              sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }],
-              collapsed: [],
+              seq: 1,
               item: {
                 type: "tool_call",
                 callId: "call_cli_snapshot",
@@ -1853,24 +1975,15 @@ describe("DaemonClient", () => {
           agentId: "agent_cli",
           agent: null,
           direction: "tail",
-          projection: "projected",
-          epoch: "epoch-1",
-          reset: false,
-          staleCursor: false,
-          gap: false,
-          window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
-          startCursor: { epoch: "epoch-1", seq: 1 },
-          endCursor: { epoch: "epoch-1", seq: 1 },
+          startSeq: 1,
+          endSeq: 1,
           hasOlder: false,
           hasNewer: false,
           entries: [
             {
               timestamp: "2026-02-08T20:20:00.000Z",
               provider: "codex",
-              seqStart: 1,
-              seqEnd: 1,
-              sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }],
-              collapsed: [],
+              seq: 1,
               item: {
                 type: "tool_call",
                 callId: "call_cli_invalid",

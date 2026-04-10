@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { isCommandAvailable } from "../../utils/executable.js";
+import { findExecutableSync, isCommandAvailable } from "../../utils/executable.js";
 import type { AgentProvider } from "./agent-sdk-types.js";
 import { AgentProviderSchema } from "./provider-manifest.js";
 
@@ -77,6 +77,16 @@ export async function resolveProviderCommandPrefix(
   };
 }
 
+let cachedShellEnv: Record<string, string> | null = null;
+
+export function resolveShellEnv(): Record<string, string> {
+  if (cachedShellEnv) {
+    return cachedShellEnv;
+  }
+  cachedShellEnv = { ...process.env } as Record<string, string>;
+  return cachedShellEnv;
+}
+
 // Env vars that indicate a running Claude Code session. If the daemon itself is
 // launched from inside Claude Code (e.g. by a Paseo agent), these leak into
 // child processes and cause "cannot be launched inside another session" errors.
@@ -100,6 +110,10 @@ export function applyProviderEnv(
     delete merged[key];
   }
   return merged;
+}
+
+export function findExecutable(name: string): string | null {
+  return findExecutableSync(name);
 }
 
 export async function isProviderCommandAvailable(

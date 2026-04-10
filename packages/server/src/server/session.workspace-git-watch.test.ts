@@ -2,6 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { Session } from "./session.js";
+import {
+  createPersistedProjectRecord,
+  createPersistedWorkspaceRecord,
+} from "./workspace-registry.js";
 
 const { watchCalls, watchMock } = vi.hoisted(() => {
   const hoistedWatchCalls: Array<{
@@ -53,11 +58,16 @@ vi.mock("./checkout-git-utils.js", () => ({
   })),
 }));
 
-import { Session } from "./session.js";
+vi.mock("@getpaseo/highlight", () => ({
+  highlightCode: vi.fn(async () => ""),
+  isLanguageSupported: vi.fn(() => false),
+}));
 
 function createSessionForWorkspaceGitWatchTests(): {
   session: Session;
   emitted: Array<{ type: string; payload: unknown }>;
+  projects: Map<number, ReturnType<typeof createPersistedProjectRecord>>;
+  workspaces: Map<number, ReturnType<typeof createPersistedWorkspaceRecord>>;
   backgroundGitFetchManager: {
     subscribe: ReturnType<typeof vi.fn>;
     subscriptions: Array<{
@@ -76,8 +86,10 @@ function createSessionForWorkspaceGitWatchTests(): {
   };
 } {
   const emitted: Array<{ type: string; payload: unknown }> = [];
-  const projects = new Map<string, any>();
-  const workspaces = new Map<string, any>();
+  const projects = new Map<number, ReturnType<typeof createPersistedProjectRecord>>();
+  const workspaces = new Map<number, ReturnType<typeof createPersistedWorkspaceRecord>>();
+  let nextProjectId = 1;
+  let nextWorkspaceId = 1;
   const backgroundGitFetchSubscriptions: Array<{
     params: { repoGitRoot: string; cwd: string };
     listener: () => void;
@@ -125,46 +137,56 @@ function createSessionForWorkspaceGitWatchTests(): {
       initialize: async () => {},
       existsOnDisk: async () => true,
       list: async () => Array.from(projects.values()),
-      get: async (projectId: string) => projects.get(projectId) ?? null,
-      upsert: async (record: any) => {
-        projects.set(record.projectId, record);
+      get: async (id: number) => projects.get(id) ?? null,
+      insert: async (record: Omit<ReturnType<typeof createPersistedProjectRecord>, "id">) => {
+        const id = nextProjectId++;
+        projects.set(id, createPersistedProjectRecord({ id, ...record }));
+        return id;
       },
-      archive: async (projectId: string, archivedAt: string) => {
-        const existing = projects.get(projectId);
+      upsert: async (record: any) => {
+        projects.set(record.id, record);
+      },
+      archive: async (id: number, archivedAt: string) => {
+        const existing = projects.get(id);
         if (!existing) {
           return;
         }
-        projects.set(projectId, {
+        projects.set(id, {
           ...existing,
           archivedAt,
           updatedAt: archivedAt,
         });
       },
-      remove: async (projectId: string) => {
-        projects.delete(projectId);
+      remove: async (id: number) => {
+        projects.delete(id);
       },
     } as any,
     workspaceRegistry: {
       initialize: async () => {},
       existsOnDisk: async () => true,
       list: async () => Array.from(workspaces.values()),
-      get: async (workspaceId: string) => workspaces.get(workspaceId) ?? null,
-      upsert: async (record: any) => {
-        workspaces.set(record.workspaceId, record);
+      get: async (id: number) => workspaces.get(id) ?? null,
+      insert: async (record: Omit<ReturnType<typeof createPersistedWorkspaceRecord>, "id">) => {
+        const id = nextWorkspaceId++;
+        workspaces.set(id, createPersistedWorkspaceRecord({ id, ...record }));
+        return id;
       },
-      archive: async (workspaceId: string, archivedAt: string) => {
-        const existing = workspaces.get(workspaceId);
+      upsert: async (record: any) => {
+        workspaces.set(record.id, record);
+      },
+      archive: async (id: number, archivedAt: string) => {
+        const existing = workspaces.get(id);
         if (!existing) {
           return;
         }
-        workspaces.set(workspaceId, {
+        workspaces.set(id, {
           ...existing,
           archivedAt,
           updatedAt: archivedAt,
         });
       },
-      remove: async (workspaceId: string) => {
-        workspaces.delete(workspaceId);
+      remove: async (id: number) => {
+        workspaces.delete(id);
       },
     } as any,
     checkoutDiffManager: {
@@ -190,17 +212,53 @@ function createSessionForWorkspaceGitWatchTests(): {
     terminalManager: null,
   }) as any;
 
-  session.listAgentPayloads = async () => [];
+  (session as any).listAgentPayloads = async () => [];
 
   return {
     session,
     emitted,
+    projects,
+    workspaces,
     backgroundGitFetchManager: {
       subscribe: backgroundGitFetchManager.subscribe,
       subscriptions: backgroundGitFetchSubscriptions,
     },
     logger,
   };
+}
+
+function seedGitWorkspace(input: {
+  projects: Map<number, ReturnType<typeof createPersistedProjectRecord>>;
+  workspaces: Map<number, ReturnType<typeof createPersistedWorkspaceRecord>>;
+  projectId: number;
+  workspaceId: number;
+  cwd: string;
+  name: string;
+}) {
+  input.projects.set(
+    input.projectId,
+    createPersistedProjectRecord({
+      id: input.projectId,
+      directory: "/tmp/repo",
+      displayName: "repo",
+      kind: "git",
+      gitRemote: "https://github.com/acme/repo.git",
+      createdAt: "2026-03-01T12:00:00.000Z",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+    }),
+  );
+  input.workspaces.set(
+    input.workspaceId,
+    createPersistedWorkspaceRecord({
+      id: input.workspaceId,
+      projectId: input.projectId,
+      directory: input.cwd,
+      displayName: input.name,
+      kind: "checkout",
+      createdAt: "2026-03-01T12:00:00.000Z",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+    }),
+  );
 }
 
 describe("workspace git watch targets", () => {
@@ -217,22 +275,17 @@ describe("workspace git watch targets", () => {
   });
 
   test("debounces watcher events and skips unchanged branch/diff snapshots", async () => {
-    const { session, emitted } = createSessionForWorkspaceGitWatchTests();
+    const { session, emitted, projects, workspaces } = createSessionForWorkspaceGitWatchTests();
     const sessionAny = session as any;
-
-    sessionAny.buildProjectPlacement = async (cwd: string) => ({
-      projectKey: cwd,
-      projectName: "repo",
-      checkout: {
-        cwd,
-        isGit: true,
-        currentBranch: "main",
-        remoteUrl: "https://github.com/acme/repo.git",
-        worktreeRoot: cwd,
-        isPaseoOwnedWorktree: false,
-        mainRepoRoot: null,
-      },
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 1,
+      workspaceId: 10,
+      cwd: "/tmp/repo",
+      name: "main",
     });
+
     resolveCheckoutGitDirMock.mockResolvedValue("/tmp/repo/.git");
     sessionAny.workspaceUpdatesSubscription = {
       subscriptionId: "sub-1",
@@ -240,7 +293,6 @@ describe("workspace git watch targets", () => {
       isBootstrapping: false,
       pendingUpdatesByWorkspaceId: new Map(),
     };
-    sessionAny.reconcileActiveWorkspaceRecords = async () => new Set();
 
     let descriptor = {
       id: "/tmp/repo",
@@ -253,13 +305,13 @@ describe("workspace git watch targets", () => {
       status: "done",
       activityAt: null,
       diffStat: { additions: 1, deletions: 0 },
+      workspaceDirectory: "/tmp/repo",
     };
 
     sessionAny.buildWorkspaceDescriptorMap = async () =>
       new Map([[descriptor.id, descriptor]]);
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo");
-    sessionAny.primeWorkspaceGitWatchFingerprints([descriptor]);
+    await sessionAny.primeWorkspaceGitWatchFingerprints([descriptor]);
 
     expect(watchCalls.map((entry) => entry.path).sort()).toEqual([
       "/tmp/repo/.git/HEAD",
@@ -305,30 +357,46 @@ describe("workspace git watch targets", () => {
   });
 
   test("closes watchers when a workspace is archived and when the session closes", async () => {
-    const { session } = createSessionForWorkspaceGitWatchTests();
+    const { session, projects, workspaces } = createSessionForWorkspaceGitWatchTests();
     const sessionAny = session as any;
 
-    sessionAny.buildProjectPlacement = async (cwd: string) => ({
-      projectKey: cwd,
-      projectName: path.basename(cwd),
-      checkout: {
-        cwd,
-        isGit: true,
-        currentBranch: "main",
-        remoteUrl: "https://github.com/acme/repo.git",
-        worktreeRoot: cwd,
-        isPaseoOwnedWorktree: false,
-        mainRepoRoot: null,
-      },
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 2,
+      workspaceId: 20,
+      cwd: "/tmp/repo-one",
+      name: "main",
+    });
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 3,
+      workspaceId: 30,
+      cwd: "/tmp/repo-two",
+      name: "main",
     });
 
     resolveCheckoutGitDirMock.mockImplementation(async (cwd: string) => path.join(cwd, ".git"));
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo-one");
+    await sessionAny.primeWorkspaceGitWatchFingerprints([
+      {
+        id: "/tmp/repo-one",
+        projectId: "/tmp/repo-one",
+        projectDisplayName: "repo-one",
+        projectRootPath: "/tmp/repo-one",
+        projectKind: "git",
+        workspaceKind: "local_checkout",
+        name: "main",
+        status: "done",
+        activityAt: null,
+        workspaceDirectory: "/tmp/repo-one",
+      },
+    ]);
     expect(sessionAny.workspaceGitWatchTargets.size).toBe(1);
     expect(watchCalls).toHaveLength(2);
 
-    await sessionAny.archiveWorkspaceRecord("/tmp/repo-one", "2026-03-21T00:00:00.000Z");
+    await sessionAny.archiveWorkspaceRecord(20, "2026-03-21T00:00:00.000Z");
 
     expect(sessionAny.workspaceGitWatchTargets.size).toBe(0);
     expect(watchCalls.every((entry) => entry.close.mock.calls.length === 1)).toBe(true);
@@ -336,7 +404,20 @@ describe("workspace git watch targets", () => {
     watchCalls.length = 0;
     watchMock.mockClear();
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo-two");
+    await sessionAny.primeWorkspaceGitWatchFingerprints([
+      {
+        id: "/tmp/repo-two",
+        projectId: "/tmp/repo-two",
+        projectDisplayName: "repo-two",
+        projectRootPath: "/tmp/repo-two",
+        projectKind: "git",
+        workspaceKind: "local_checkout",
+        name: "main",
+        status: "done",
+        activityAt: null,
+        workspaceDirectory: "/tmp/repo-two",
+      },
+    ]);
     expect(sessionAny.workspaceGitWatchTargets.size).toBe(1);
     expect(watchCalls).toHaveLength(2);
 
@@ -366,25 +447,21 @@ describe("workspace git watch targets", () => {
   });
 
   test("subscribes to the background fetch manager when a git watch target is created", async () => {
-    const { session, backgroundGitFetchManager } = createSessionForWorkspaceGitWatchTests();
+    const { session, projects, workspaces, backgroundGitFetchManager } =
+      createSessionForWorkspaceGitWatchTests();
     const sessionAny = session as any;
 
-    sessionAny.buildProjectPlacement = async (cwd: string) => ({
-      projectKey: cwd,
-      projectName: path.basename(cwd),
-      checkout: {
-        cwd,
-        isGit: true,
-        currentBranch: "main",
-        remoteUrl: "https://github.com/acme/repo.git",
-        worktreeRoot: cwd,
-        isPaseoOwnedWorktree: false,
-        mainRepoRoot: null,
-      },
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 4,
+      workspaceId: 40,
+      cwd: "/tmp/repo",
+      name: "main",
     });
     resolveCheckoutGitDirMock.mockResolvedValue("/tmp/repo/.git");
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo");
+    await sessionAny.syncWorkspaceGitWatchTarget("/tmp/repo", { isGit: true });
 
     expect(backgroundGitFetchManager.subscribe).toHaveBeenCalledWith(
       { repoGitRoot: "/tmp/repo/.git", cwd: "/tmp/repo" },
@@ -396,29 +473,33 @@ describe("workspace git watch targets", () => {
   });
 
   test("stores separate background fetch subscriptions per workspace and unsubscribes removed targets", async () => {
-    const { session, backgroundGitFetchManager } = createSessionForWorkspaceGitWatchTests();
+    const { session, projects, workspaces, backgroundGitFetchManager } =
+      createSessionForWorkspaceGitWatchTests();
     const sessionAny = session as any;
 
-    sessionAny.buildProjectPlacement = async (cwd: string) => ({
-      projectKey: cwd,
-      projectName: path.basename(cwd),
-      checkout: {
-        cwd,
-        isGit: true,
-        currentBranch: "main",
-        remoteUrl: "https://github.com/acme/repo.git",
-        worktreeRoot: cwd,
-        isPaseoOwnedWorktree: false,
-        mainRepoRoot: null,
-      },
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 5,
+      workspaceId: 50,
+      cwd: "/tmp/repo",
+      name: "main",
+    });
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 6,
+      workspaceId: 60,
+      cwd: "/tmp/repo-feature",
+      name: "feature",
     });
     resolveCheckoutGitDirMock.mockImplementation(async (cwd: string) =>
       cwd === "/tmp/repo" ? "/tmp/repo/.git" : "/tmp/repo/.git/worktrees/feature",
     );
     sessionAny.resolveWorkspaceGitRefsRoot = vi.fn(async () => "/tmp/repo/.git");
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo");
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo-feature");
+    await sessionAny.syncWorkspaceGitWatchTarget("/tmp/repo", { isGit: true });
+    await sessionAny.syncWorkspaceGitWatchTarget("/tmp/repo-feature", { isGit: true });
 
     expect(backgroundGitFetchManager.subscribe).toHaveBeenCalledTimes(2);
     expect(backgroundGitFetchManager.subscriptions[0]?.params).toEqual({
@@ -440,21 +521,17 @@ describe("workspace git watch targets", () => {
   });
 
   test("refreshes the workspace when the background fetch manager callback fires and unsubscribes on cleanup", async () => {
-    const { session, emitted, backgroundGitFetchManager } = createSessionForWorkspaceGitWatchTests();
+    const { session, emitted, projects, workspaces, backgroundGitFetchManager } =
+      createSessionForWorkspaceGitWatchTests();
     const sessionAny = session as any;
 
-    sessionAny.buildProjectPlacement = async (cwd: string) => ({
-      projectKey: cwd,
-      projectName: path.basename(cwd),
-      checkout: {
-        cwd,
-        isGit: true,
-        currentBranch: "main",
-        remoteUrl: "https://github.com/acme/repo.git",
-        worktreeRoot: cwd,
-        isPaseoOwnedWorktree: false,
-        mainRepoRoot: null,
-      },
+    seedGitWorkspace({
+      projects,
+      workspaces,
+      projectId: 7,
+      workspaceId: 70,
+      cwd: "/tmp/repo",
+      name: "main",
     });
     resolveCheckoutGitDirMock.mockResolvedValue("/tmp/repo/.git");
     sessionAny.workspaceUpdatesSubscription = {
@@ -481,7 +558,7 @@ describe("workspace git watch targets", () => {
     sessionAny.buildWorkspaceDescriptorMap = async () =>
       new Map([[descriptor.id, descriptor]]);
 
-    await sessionAny.ensureWorkspaceRegistered("/tmp/repo");
+    await sessionAny.syncWorkspaceGitWatchTarget("/tmp/repo", { isGit: true });
     sessionAny.primeWorkspaceGitWatchFingerprints([descriptor]);
 
     descriptor = {
