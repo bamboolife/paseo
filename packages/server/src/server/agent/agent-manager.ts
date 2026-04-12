@@ -2568,7 +2568,8 @@ export class AgentManager {
 
     if (typeof normalized.model === "string") {
       const trimmed = normalized.model.trim();
-      normalized.model = trimmed.length > 0 ? trimmed : undefined;
+      // "default" means use the provider's default (e.g., from ~/.claude/settings.json)
+      normalized.model = trimmed.length > 0 && trimmed !== "default" ? trimmed : undefined;
     }
 
     return normalized;
